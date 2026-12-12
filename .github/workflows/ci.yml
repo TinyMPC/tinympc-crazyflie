@@ -1,0 +1,66 @@
+name: Crazyflie CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: apps/controller_tinympc_eigen
+
+jobs:
+  host:
+    name: Controller tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CXX: clang++
+      UBSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Check coordinate transforms
+        run: python3 tests/test_local_frame.py
+      - name: Check controller selection and motor outputs
+        run: python3 tests/test_firmware.py
+
+  firmware:
+    name: Build Crazyflie firmware
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install Arm toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib
+          arm-none-eabi-g++ --version
+      - name: Build the out-of-tree controller
+        run: |
+          make -j2 | tee "$RUNNER_TEMP/firmware.log"
+          test -s build/cf2.bin
+          grep -qx 'CONFIG_CONTROLLER_OOT=y' build/.config
+      - name: Report memory usage
+        run: |
+          # Use the capacities printed by Bitcraze for the selected target.
+          {
+            echo '### Crazyflie memory usage (bytes)'
+            echo
+            echo '```'
+            for region in Flash RAM CCM; do
+              grep -E "^$region +[|]" "$RUNNER_TEMP/firmware.log"
+            done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
