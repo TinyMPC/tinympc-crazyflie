@@ -41,6 +41,11 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
+      - name: Resolve the pinned Bitcraze release for the firmware version
+        working-directory: crazyflie-firmware
+        run: |
+          git fetch --depth=1 --tags --no-recurse-submodules origin
+          git describe --tags HEAD
       - name: Install Arm toolchain
         run: |
           sudo apt-get update
