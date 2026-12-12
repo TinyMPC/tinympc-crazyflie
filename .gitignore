@@ -1,0 +1,8 @@
+build/
+__pycache__/
+.DS_Store
+cf_cache/
+*.cmd
+*.tmp
+*.o
+*:Zone.Identifier
