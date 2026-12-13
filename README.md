@@ -37,7 +37,9 @@ make PROFILE=brushless       # Crazyflie 2.1 Brushless with legs
 make PROFILE=brushless-lab   # Brushless with both decks and guards
 ```
 
-Plain `make` selects `brushless-lab` to preserve the original controller parameters. Each profile has its own build directory. You can switch profiles without cleaning or regenerating parameters. The final line prints the firmware path. Building leaves the aircraft untouched.
+Plain `make` selects `brushless-lab`. This profile preserves A²R's motor commands and input bounds. It turns off Bitcraze battery compensation for the whole build, including PID. All other profiles use compensation. See [motor output](apps/controller_tinympc_eigen/README.md#motor-output) for details.
+
+Each profile has its own build directory. You can switch profiles without cleaning or regenerating parameters. The final line prints the firmware path. Building leaves the aircraft untouched.
 
 **Upgrading from an older checkout?** Run `git submodule update --init --recursive` at the repository root. Ignore the old top-level `build/cf2.bin` in the app. Use the file in the profile directory above.
 

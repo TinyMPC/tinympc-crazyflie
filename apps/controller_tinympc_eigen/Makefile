@@ -37,8 +37,10 @@ endif
 ifeq ($(brushless),1)
 board := cf21bl
 platform := CF21BL
-board_checks := CONFIG_MOTORS_REQUIRE_ARMING=y CONFIG_MOTORS_ESC_PROTOCOL_DSHOT=y \
-                CONFIG_THRUST_BAT_COMPENSATION_MAX_THRUST=200
+board_checks := CONFIG_MOTORS_REQUIRE_ARMING=y CONFIG_MOTORS_ESC_PROTOCOL_DSHOT=y
+ifneq ($(PROFILE),brushless-lab)
+board_checks += CONFIG_THRUST_BAT_COMPENSATION_MAX_THRUST=200
+endif
 else ifeq ($(brushless),0)
 board := cf2
 platform := CF2
@@ -46,6 +48,17 @@ board_checks := CONFIG_CRAZYFLIE_LEGACY_PROPELLERS=y
 else
 $(error Invalid platform in $(header))
 endif
+# A2R's brushless driver passed the controller's motor ratio through unchanged.
+# Use the stock firmware's build option to preserve that behavior for the lab.
+ifeq ($(PROFILE),brushless-lab)
+EXTRA_CFLAGS += -DTINYMPC_A2R_MOTOR_COMMANDS=1
+compensation := n
+compensation_check := \# CONFIG_ENABLE_THRUST_BAT_COMPENSATED is not set
+else
+compensation := y
+compensation_check := CONFIG_ENABLE_THRUST_BAT_COMPENSATED=y
+endif
+
 # A custom profile can change boards. Never keep both boards' binaries in
 # one directory or reuse a different platform's Kconfig state.
 override variant := $(if $(filter custom,$(PROFILE)),custom-$(board),$(PROFILE))
@@ -76,6 +89,7 @@ prepare:
 
 $(out)/.config: $(defconfig) app-config $(header) Makefile | prepare
 	@cat $(defconfig) app-config > $(out)/profile.config
+	@echo 'CONFIG_ENABLE_THRUST_BAT_COMPENSATED=$(compensation)' >> $(out)/profile.config
 ifeq ($(board),cf2)
 	@echo 'CONFIG_CRAZYFLIE_LEGACY_PROPELLERS=y' >> $(out)/profile.config
 endif
@@ -84,7 +98,7 @@ endif
 
 check-config: $(out)/.config | prepare
 	@for entry in CONFIG_PLATFORM_$(platform)=y CONFIG_CONTROLLER_OOT=y \
-		CONFIG_ENABLE_THRUST_BAT_COMPENSATED=y CONFIG_MODIFIED_CF_MASS=$(mass) $(board_checks); do \
+		"$(compensation_check)" CONFIG_MODIFIED_CF_MASS=$(mass) $(board_checks); do \
 		grep -Fxq "$$entry" "$<" || { echo "Expected $$entry in $<. Run make clean PROFILE=$(PROFILE) and rebuild." >&2; exit 1; }; \
 	done
 

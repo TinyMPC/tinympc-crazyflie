@@ -80,6 +80,12 @@ jobs:
           grep -Fxq 'CONFIG_CONTROLLER_OOT=y' "$out/.config"
           grep -Fxq "CONFIG_MODIFIED_CF_MASS=$MASS_MG" "$out/.config"
           grep -Fq "/profiles/$PROFILE/tinympc_generated_params.h" "$out/app/src/.controller_tinympc.o.cmd"
+          if [[ "$PROFILE" == brushless-lab ]]; then
+            grep -Fxq '# CONFIG_ENABLE_THRUST_BAT_COMPENSATED is not set' "$out/.config"
+            grep -Fq -- '-DTINYMPC_A2R_MOTOR_COMMANDS=1' "$out/app/src/.controller_tinympc.o.cmd"
+          else
+            grep -Fxq 'CONFIG_ENABLE_THRUST_BAT_COMPENSATED=y' "$out/.config"
+          fi
           git diff --exit-code -- profiles
       - name: Check default selection, switching and invalid profiles
         if: matrix.profile == 'brushed'

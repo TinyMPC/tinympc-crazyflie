@@ -16,7 +16,16 @@ With TinyMPC selected, `en_traj = true` in [controller_tinympc.cpp](src/controll
 
 ### Motor output
 
-TinyMPC requests thrust in newtons for each motor. The controller limits the request to the board's thrust range and sends the fraction of `THRUST_MAX` through `controlModeForce`. Bitcraze's [power distribution](https://github.com/bitcraze/crazyflie-firmware/blob/2026.08/src/modules/src/power_distribution_quadrotor.c) scales that fraction to 16 bits. The [motor driver](https://github.com/bitcraze/crazyflie-firmware/blob/2026.08/src/drivers/src/motors.c#L180-L221) then applies battery compensation. Keep compensation enabled so this conversion runs exactly once.
+TinyMPC computes a thrust request per motor. The profile determines how it reaches the [Bitcraze motor driver](https://github.com/bitcraze/crazyflie-firmware/blob/2026.08/src/drivers/src/motors.c#L180-L221).
+
+| Profile | Motor command | Battery compensation |
+| --- | --- | --- |
+| `brushless-lab` | Original [A²R motor ratio](https://github.com/A2R-Lab/tinympc-crazyflie/blob/cd418ffe4254dd963cd1272701447a9d112929d6/apps/controller_tinympc_eigen/src/controller_tinympc.cpp#L434-L454) and solver input bounds | Off for every controller in this build, including PID |
+| `brushed`, `brushless`, `custom` | Fraction of the board's maximum thrust, limited to the board's range | On |
+
+Both paths use Bitcraze's [power distribution](https://github.com/bitcraze/crazyflie-firmware/blob/2026.08/src/modules/src/power_distribution_quadrotor.c) to scale the command to 16 bits. A²R's brushless driver passed that ratio through unchanged. Enabling [battery compensation](https://www.bitcraze.io/documentation/repository/crazyflie-firmware/master/functional-areas/battery_compensation/) would reinterpret the ratio as a thrust request. The build checks the pairing automatically.
+
+For the lab profile, a fixed thrust request gives the same motor command as the battery discharges. Actual thrust can still change with voltage. Matching the A²R commands does not establish identical flight performance on the new firmware.
 
 The stored figure eight uses the original motor model to convert its reference commands to thrust offsets. The controller adds the solver's output to the modeled hover thrust before sending each motor request.
 
@@ -76,7 +85,7 @@ make test PROFILE=brushless
 make test PROFILE=brushless-lab
 ```
 
-These tests compile selected production functions with a host C++17 compiler and use no radio. They check coordinate transforms, PID startup, controller switching, motor saturation and disabled output. The hover test sends each motor request through Bitcraze's power distribution and battery compensation code at 3.7 V and 4.2 V, then checks the modeled thrust.
+These tests compile selected production functions with a host C++17 compiler and use no radio. They check coordinate transforms, PID startup, controller switching, motor saturation and disabled output. For the lab profile, the tests compare the driver output at 3.5 V, 3.7 V and 4.2 V against A²R commands below, at and above hover. For compensated profiles, they verify the modeled hover thrust at 3.7 V and 4.2 V.
 
 The tests enable AddressSanitizer and UndefinedBehaviorSanitizer by default. If AddressSanitizer fails during startup, run with UndefinedBehaviorSanitizer alone, for example `SANITIZERS=undefined make test PROFILE=brushed`.
 

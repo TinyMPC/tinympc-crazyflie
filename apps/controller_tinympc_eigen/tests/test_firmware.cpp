@@ -7,7 +7,9 @@
 #include "platform_defaults.h"
 
 #define ASSERT assert
+#ifdef CONFIG_ENABLE_THRUST_BAT_COMPENSATED
 constexpr int NBR_OF_MOTORS = STABILIZER_NR_OF_MOTORS;
+#endif
 
 constexpr int NINPUTS = TINYMPC_GENERATED_INPUT_DIM;
 static Eigen::Vector4f ZU_new[1];
@@ -81,6 +83,20 @@ int main() {
   setpoint_t setpoint{};
   motors_thrust_uncapped_t motors{};
   setpoint.mode.z = modeAbs;
+#ifdef TINYMPC_A2R_MOTOR_COMMANDS
+  // Golden 16-bit commands from A2R cd418ff and its de14ff9f brushless driver.
+  // Include both sides of hover. A compensated mapping also matches hover at 3.7 V.
+  assert(fabsf(tinympc_generated_input_upper[0] - 0.2024895f) < 1e-6f);
+  ZU_new[0] << -0.03f, 0.0f, 0.03f, 0.25f;
+  setMotorCommands(&control, &setpoint);
+  powerDistribution(&control, &motors);
+  const int expected[] = {33214, 38923, 43896, 65535};
+  for (float voltage : {3.5f, 3.7f, 4.2f}) {
+    for (int i = 0; i < NINPUTS; ++i) {
+      assert(motorsCompensateBatteryVoltage(i, motors.list[i], voltage) == expected[i]);
+    }
+  }
+#else
   // Pass hover through the pinned motor driver, then evaluate the board's
   // forward voltage-to-thrust curve. This catches double PWM conversion.
   ZU_new[0].setZero();
@@ -96,6 +112,7 @@ int main() {
       assert(fabsf(force - hover) < 1e-5f);
     }
   }
+#endif
   // Include both saturation limits and exercise each motor independently.
   for (int sample = 0; sample <= 1024; ++sample) {
     for (int i = 0; i < NINPUTS; ++i) {
@@ -108,9 +125,15 @@ int main() {
       const float command = control.normalizedForces[i];
       assert(command >= 0 && command <= 1);
       assert(motors.list[i] == static_cast<uint16_t>(command * UINT16_MAX));
+#ifdef TINYMPC_A2R_MOTOR_COMMANDS
+      const float thrust = ZU_new[0](i) + tinympc_generated_physical_hover_thrust[i];
+      const float ratio = thrust <= 0.0f ? 0.0f : fminf(1.0f, sqrtf(thrust / 3.72e-8f) / 2900.0f);
+      assert(motors.list[i] == static_cast<uint16_t>(ratio * UINT16_MAX));
+#else
       const float requested = fmaxf(0, fminf(hover + ZU_new[0](i), THRUST_MAX));
       const float dispatched = motors.list[i] * THRUST_MAX / UINT16_MAX;
       assert(fabsf(dispatched - requested) < 4e-6f);
+#endif
     }
   }
   ZU_new[0].setConstant(0.1f);
@@ -118,5 +141,5 @@ int main() {
   setMotorCommands(&control, &setpoint);
   powerDistribution(&control, &motors);
   for (auto value : motors.list) assert(value == 0);
-  std::puts("PASS: PID startup, controller switching, compensated hover, per-motor scaling and disabled output");
+  std::puts("PASS: PID startup, controller switching, motor driver at hover, per-motor scaling and disabled output");
 }
