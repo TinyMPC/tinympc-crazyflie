@@ -1,49 +1,102 @@
-# The firmware uses the Kbuild build system. There are 'Kbuild' files in this
-# example that outlays what needs to be built. (check src/Kbuild).
-#
-# The firmware is configured using options in Kconfig files, the
-# values of these end up in the .config file in the firmware directory.
-#
-# By setting the OOT_CONFIG (it is '$(PWD)/oot-config' by default) environment
-# variable you can provide a custom configuration. It is important that you
-# enable the app-layer. See app-config in this directory for example.
-
-#
-# We want to execute the main Makefile for the firmware project,
-# it will handle the build for us.
-#
-CRAZYFLIE_BASE := ../../crazyflie-firmware
-
-# On macOS, Crazyflie's merge_config.sh requires GNU readlink/sed/cp.
-# If Homebrew gnubin shims exist, prepend them automatically.
-COREUTILS_GNUBIN := $(firstword $(wildcard /opt/homebrew/opt/coreutils/libexec/gnubin) $(wildcard /usr/local/opt/coreutils/libexec/gnubin))
-GNU_SED_GNUBIN := $(firstword $(wildcard /opt/homebrew/opt/gnu-sed/libexec/gnubin) $(wildcard /usr/local/opt/gnu-sed/libexec/gnubin))
-ifneq ($(COREUTILS_GNUBIN),)
-export PATH := $(COREUTILS_GNUBIN):$(PATH)
+# The profile selects both the controller model and the Bitcraze board.
+ifneq ($(filter cload,$(MAKECMDGOALS)),)
+ifndef PROFILE
+$(error Specify PROFILE explicitly for cload so it cannot silently select a different aircraft)
 endif
-ifneq ($(GNU_SED_GNUBIN),)
-export PATH := $(GNU_SED_GNUBIN):$(PATH)
+endif
+PROFILE ?= brushless-lab
+override profiles := brushed brushless brushless-lab custom
+ifneq ($(words $(PROFILE)),1)
+$(error Choose one PROFILE from: $(profiles))
+endif
+ifneq ($(PROFILE),$(filter $(profiles),$(PROFILE)))
+$(error Unknown PROFILE '$(PROFILE)'. Choose one of: $(profiles))
 endif
 
-#
-# To include header files from other directories
-#
-# EXTRA_CFLAGS += -lstdc++
-# EXTRA_CFLAGS += -lgcc
-# EXTRA_CFLAGS += -lc
-# EXTRA_CFLAGS += -lm
-EXTRA_CFLAGS += -I$(CURDIR)/TinyMPC-ADMM/ext/Eigen
-EXTRA_CFLAGS += -I$(CURDIR)/TinyMPC-ADMM/src
-EXTRA_CFLAGS += -DEIGEN_INITIALIZE_MATRICES_BY_ZERO
-EXTRA_CFLAGS += -DEIGEN_NO_MALLOC
-EXTRA_CFLAGS += -DNDEBUG
-EXTRA_CFLAGS += -Wno-unused-result
-#
-# We override the default OOT_CONFIG here, we could also name our config
-# to oot-config and that would be the default.
-#
-OOT_CONFIG := $(CURDIR)/app-config
+fw := $(abspath ../../crazyflie-firmware)
+model := $(CURDIR)/profiles/$(PROFILE)
+header := $(model)/tinympc_generated_params.h
+ifeq ($(wildcard $(fw)/configs/cf21bl_defconfig),)
+$(error Missing Bitcraze firmware. Run git submodule update --init --recursive from the repository root)
+endif
+ifeq ($(wildcard $(header)),)
+$(error Missing $(header). Run python3 tools/tinympc_to_crazyflie_adapter.py$(if $(filter-out custom,$(PROFILE)), --profile $(PROFILE)))
+endif
 
-OOT_USES_CXX := 1
+# Read the target from the same generated header that the controller includes.
+brushless := $(shell awk '$$2 == "TINYMPC_GENERATED_IS_BRUSHLESS" {print $$3}' $(header))
+mass := $(shell awk '$$2 == "TINYMPC_GENERATED_MASS_MG" && $$3 ~ /^[0-9]+$$/ {print $$3}' $(header))
+ifeq ($(mass),)
+$(error Missing vehicle mass in $(header))
+endif
+ifneq ($(PROFILE),custom)
+ifneq ($(brushless),$(if $(filter brushed,$(PROFILE)),0,1))
+$(error Motor model in $(header) does not match PROFILE=$(PROFILE))
+endif
+endif
+ifeq ($(brushless),1)
+board := cf21bl
+platform := CF21BL
+board_checks := CONFIG_MOTORS_REQUIRE_ARMING=y CONFIG_MOTORS_ESC_PROTOCOL_DSHOT=y \
+                CONFIG_THRUST_BAT_COMPENSATION_MAX_THRUST=200
+else ifeq ($(brushless),0)
+board := cf2
+platform := CF2
+board_checks := CONFIG_CRAZYFLIE_LEGACY_PROPELLERS=y
+else
+$(error Invalid platform in $(header))
+endif
+# A custom profile can change boards. Never keep both boards' binaries in
+# one directory or reuse a different platform's Kconfig state.
+override variant := $(if $(filter custom,$(PROFILE)),custom-$(board),$(PROFILE))
+override out := $(CURDIR)/build/$(variant)
+override app := $(out)/app
+defconfig := $(fw)/configs/$(board)_defconfig
 
-include $(CRAZYFLIE_BASE)/tools/make/oot.mk
+EXTRA_CFLAGS += -I$(model) -I$(CURDIR)/src
+EXTRA_CFLAGS += -I$(CURDIR)/TinyMPC-ADMM/ext/Eigen -I$(CURDIR)/TinyMPC-ADMM/src
+EXTRA_CFLAGS += -I$(CURDIR)/TinyMPC-ADMM/src/tinympc
+EXTRA_CFLAGS += -DEIGEN_INITIALIZE_MATRICES_BY_ZERO -DEIGEN_NO_MALLOC -DNDEBUG -Wno-unused-result
+fwargs = -C $(fw) KBUILD_OUTPUT=$(out) OOT=$(app) OOT_USES_CXX=1 EXTRA_CFLAGS="$(EXTRA_CFLAGS)"
+
+.PHONY: all clean test prepare check-config cload menuconfig nconfig xconfig gconfig
+all: check-config
+	@$(MAKE) $(fwargs)
+	@test -s "$(out)/$(board).bin"
+	@echo "TinyMPC $(PROFILE) firmware: build/$(variant)/$(board).bin"
+
+# Kbuild puts out-of-tree objects next to their sources. Link individual source
+# files into a private tree so even simultaneous profiles never share objects.
+prepare:
+	@echo "TinyMPC profile: $(PROFILE) ($(board), $(mass) mg)"
+	@mkdir -p $(app)/src $(app)/TinyMPC-ADMM/src/tinympc
+	@for f in Kbuild src/Kbuild src/*.cpp TinyMPC-ADMM/src/tinympc/Kbuild TinyMPC-ADMM/src/tinympc/*.cpp; do \
+		ln -sfn "$(CURDIR)/$$f" "$(app)/$$f" || exit 1; \
+	done
+
+$(out)/.config: $(defconfig) app-config $(header) Makefile | prepare
+	@cat $(defconfig) app-config > $(out)/profile.config
+ifeq ($(board),cf2)
+	@echo 'CONFIG_CRAZYFLIE_LEGACY_PROPELLERS=y' >> $(out)/profile.config
+endif
+	@printf '\nCONFIG_MODIFY_CF_MASS=y\nCONFIG_MODIFIED_CF_MASS=%s\n' "$(mass)" >> $(out)/profile.config
+	@$(MAKE) $(fwargs) KCONFIG_ALLCONFIG=$(out)/profile.config alldefconfig
+
+check-config: $(out)/.config | prepare
+	@for entry in CONFIG_PLATFORM_$(platform)=y CONFIG_CONTROLLER_OOT=y \
+		CONFIG_ENABLE_THRUST_BAT_COMPENSATED=y CONFIG_MODIFIED_CF_MASS=$(mass) $(board_checks); do \
+		grep -Fxq "$$entry" "$<" || { echo "Expected $$entry in $<. Run make clean PROFILE=$(PROFILE) and rebuild." >&2; exit 1; }; \
+	done
+
+menuconfig nconfig xconfig gconfig: check-config
+	@$(MAKE) $(fwargs) $@
+
+cload: all
+	@$(MAKE) $(fwargs) cload
+
+test:
+	PROFILE=$(PROFILE) python3 tests/test_local_frame.py
+	PROFILE=$(PROFILE) python3 tests/test_firmware.py
+
+clean:
+	$(RM) -r "build/$(variant)"

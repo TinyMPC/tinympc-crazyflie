@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from test_local_frame import definition
+from test_local_frame import definition, profile_directory
 
 
 def main():
@@ -14,15 +14,27 @@ def main():
     source = (app / "src/controller_tinympc.cpp").read_text()
     controller = (fw / "modules/src/controller/controller.c").read_text()
     motors = (fw / "modules/src/power_distribution_quadrotor.c").read_text()
+    driver = (fw / "drivers/src/motors.c").read_text()
     functions = [
         definition(controller, "void controllerInit("),
         definition(source, "void controllerOutOfTreeInit("),
         definition(source, "static void setMotorCommands("),
         definition(motors, "static void powerDistributionForce("),
         definition(motors, "void powerDistribution("),
+        definition(driver, "float motorsCompensateBatteryVoltage("),
     ]
     with tempfile.TemporaryDirectory(prefix="tinympc-firmware-") as directory:
         temp = Path(directory)
+        (temp / "autoconf.h").write_text("""\
+#define CONFIG_ENABLE_THRUST_BAT_COMPENSATED 1
+#if TINYMPC_GENERATED_IS_BRUSHLESS
+#define CONFIG_PLATFORM_CF21BL 1
+#define CONFIG_THRUST_BAT_COMPENSATION_MAX_THRUST 200
+#else
+#define CONFIG_PLATFORM_CF2 1
+#define CONFIG_CRAZYFLIE_LEGACY_PROPELLERS 1
+#endif
+""")
         (temp / "production_firmware.h").write_text("\n\n".join(functions))
         binary = temp / "test_firmware"
         subprocess.run([
@@ -33,8 +45,9 @@ def main():
             "-isystem", str(fw / "modules/interface"),
             "-isystem", str(fw / "modules/interface/controller"),
             "-isystem", str(fw / "hal/interface"),
+            "-isystem", str(fw / "platform/interface"),
             "-isystem", str(fw / "utils/interface/lighthouse"),
-            "-I", str(app / "src"), "-I", str(temp),
+            "-I", str(profile_directory(app)), "-I", str(app / "src"), "-I", str(temp),
             str(app / "tests/test_firmware.cpp"), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)

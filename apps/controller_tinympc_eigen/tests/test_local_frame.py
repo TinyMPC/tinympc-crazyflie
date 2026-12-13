@@ -6,6 +6,14 @@ import subprocess
 import tempfile
 
 
+def profile_directory(app):
+    profile = os.environ.get("PROFILE", "brushless-lab")
+    directory = app / "profiles" / profile
+    if directory.parent != app / "profiles" or not (directory / "tinympc_generated_params.h").is_file():
+        raise SystemExit(f"Missing parameters for PROFILE={profile!r}")
+    return directory
+
+
 def definition(source, marker):
     start = source.index(marker)
     opening = source.index("{", start)
@@ -42,7 +50,7 @@ def main():
             "-fsanitize=" + os.environ.get("SANITIZERS", "address,undefined"),
             "-isystem", str(app / "TinyMPC-ADMM/ext/Eigen"),
             "-isystem", str(repo / "crazyflie-firmware/src/modules/interface"),
-            "-I", str(app / "src"), "-I", str(temp),
+            "-I", str(profile_directory(app)), "-I", str(app / "src"), "-I", str(temp),
             str(app / "tests/test_local_frame.cpp"), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)

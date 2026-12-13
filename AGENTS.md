@@ -8,17 +8,19 @@ Use the host checks below for routine development. The app's `test.py` commands 
 
 - Work in [apps/controller_tinympc_eigen](apps/controller_tinympc_eigen/). The controller lives in `src/controller_tinympc.cpp`. The on-board solver lives in `TinyMPC-ADMM/src/tinympc/`.
 - The root `TinyMPC/` submodule supplies parameter generation. The `crazyflie-firmware/` submodule supplies stock Bitcraze firmware. Keep integration changes in the app. Review submodule pointer changes explicitly when updating dependencies.
-- Generate `src/tinympc_generated_params.h` with `python3 tools/tinympc_to_crazyflie_adapter.py` from the app directory. Choose the intended hardware and solver settings at the prompts. Review the diff and include the regenerated header with model changes. See [parameter generation](apps/controller_tinympc_eigen/README.md#parameter-generation) for prerequisites.
+- Regenerate a preset with `python3 tools/tinympc_to_crazyflie_adapter.py --profile NAME` from the app directory. Review and commit `profiles/NAME/tinympc_generated_params.h` with any model changes. Running without a profile writes only the ignored custom header. See [parameter generation](apps/controller_tinympc_eigen/README.md#parameter-generation).
 
 ## Verification
 
-From the repository root, initialize submodules on a fresh clone with `git submodule update --init --recursive`. For controller or firmware changes, run the following from the root.
+From the repository root, initialize submodules on a fresh clone with `git submodule update --init --recursive`. For controller or firmware changes, install the [model test dependencies](apps/controller_tinympc_eigen/README.md#custom-parameters) and run the following from the root.
 
 ```sh
 cd apps/controller_tinympc_eigen
-python3 tests/test_local_frame.py
-python3 tests/test_firmware.py
-make
+python3 tests/test_profiles.py -v
+for profile in brushed brushless brushless-lab; do
+    make test PROFILE="$profile" || exit 1
+    make PROFILE="$profile" || exit 1
+done
 ```
 
 - The host tests extract production functions by name. Update the extraction markers if you rename or move a tested function. Keep the assertions for frame transforms, PID startup, explicit TinyMPC selection and disabled motor output.

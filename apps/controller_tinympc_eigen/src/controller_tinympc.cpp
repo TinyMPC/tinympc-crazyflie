@@ -43,6 +43,21 @@ extern "C" {
 #include <stdbool.h>
 
 #include "autoconf.h"
+
+#if TINYMPC_GENERATED_IS_BRUSHLESS
+#ifndef CONFIG_PLATFORM_CF21BL
+#error "Brushless TinyMPC parameters require the cf21bl firmware target"
+#endif
+#elif !defined(CONFIG_PLATFORM_CF2)
+#error "Brushed TinyMPC parameters require the cf2 firmware target"
+#endif
+static_assert(CONFIG_MODIFIED_CF_MASS == TINYMPC_GENERATED_MASS_MG,
+              "Firmware and TinyMPC vehicle masses must match");
+
+#include "platform_defaults.h"
+#ifndef CONFIG_ENABLE_THRUST_BAT_COMPENSATED
+#error "TinyMPC expects Bitcraze battery compensation for normalized thrust"
+#endif
 #include "app.h"
 #include "config.h"
 #include "FreeRTOS.h"
@@ -212,7 +227,9 @@ static void loadGeneratedSolverData(void) {
     BPf(input) = tinympc_generated_BPf[input];
     ug(input) = tinympc_generated_hover_reference[input];
     lcu(input) = tinympc_generated_input_lower[input * (NHORIZON - 1)];
-    ucu(input) = tinympc_generated_input_upper[input * (NHORIZON - 1)];
+    // Intersect the model's actuator limit with the firmware's per-motor cap.
+    ucu(input) = fminf(tinympc_generated_input_upper[input * (NHORIZON - 1)],
+                       THRUST_MAX - tinympc_generated_physical_hover_thrust[input]);
     R(input, input) = tinympc_generated_R_diagonal[input];
     for (int state = 0; state < NSTATES; ++state) {
       Kinf(input, state) = tinympc_generated_Kinf[input * NSTATES + state];
@@ -398,12 +415,13 @@ bool controllerOutOfTreeTest() {
 
 static void setMotorCommands(control_t* control, const setpoint_t* setpoint) {
   static_assert(NINPUTS == STABILIZER_NR_OF_MOTORS, "motor count mismatch");
-  // Bitcraze clips each normalized command and scales it by UINT16_MAX.
+  // Bitcraze 2026.08 applies its voltage-to-PWM conversion after distribution.
+  // It interprets normalizedForces[i] as a fraction of THRUST_MAX in newtons.
   control->controlMode = controlModeForce;
   for (int i = 0; i < NINPUTS; ++i) {
+    const float thrust = ZU_new[0](i) + tinympc_generated_physical_hover_thrust[i];
     control->normalizedForces[i] = setpoint->mode.z == modeDisable ? 0.0f :
-        tinympc_generated_thrust_to_normalized_command(
-            ZU_new[0](i) + tinympc_generated_physical_hover_thrust[i]);
+        fminf(fmaxf(thrust / THRUST_MAX, 0.0f), 1.0f);
   }
 }
 
