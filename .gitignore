@@ -6,3 +6,6 @@ cf_cache/
 *.tmp
 *.o
 *:Zone.Identifier
+
+/apps/controller_tinympc_eigen/profiles/custom/
+/apps/controller_tinympc_eigen/.venv/

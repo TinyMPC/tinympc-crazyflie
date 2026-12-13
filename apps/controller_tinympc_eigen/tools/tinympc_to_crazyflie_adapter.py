@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import subprocess
 import sys
@@ -25,21 +26,48 @@ class CompileTimeProblem:
     max_active_state_halfspaces: int = 1
     constrained_horizon_knots: int = 0
     crazyflie: str = "brushless"
-    deck: str = "both"
-    propeller_guards: bool = True
+    deck: str = "none"
+    propeller_guards: bool = False
+    lab_reference: bool = False
     admm_rho: float = 250.0
 
 
-PROBLEM = CompileTimeProblem()
+# Firmware builds use the checked-in headers. Only regeneration needs NumPy,
+# Autograd and the TinyMPC submodule.
+PROFILES = {
+    "brushed": CompileTimeProblem(crazyflie="brushed"),
+    "brushless": CompileTimeProblem(),
+    "brushless-lab": CompileTimeProblem(deck="both", propeller_guards=True, lab_reference=True),
+}
+PROFILE_DIR = Path(__file__).resolve().parents[1] / "profiles"
+DECK_MASS_MG = {"aideck": 4400, "flowdeck": 1600}
+DECKS = {"none": (), "aideck": ("aideck",), "flowdeck": ("flowdeck",), "both": ("aideck", "flowdeck")}
+# Bitcraze specifies 34 g with legs and 37 g with guards for the 2.1 Brushless.
+GUARD_DELTA_MG = 37000 - 34000
+LAB_MASS_MG = 45000
+
+
+def vehicle_mass_mg(problem: CompileTimeProblem) -> int:
+    if problem.deck not in DECKS:
+        raise ValueError(f"unsupported deck selection: {problem.deck}")
+    if problem.lab_reference:
+        if (problem.crazyflie, problem.deck, problem.propeller_guards) != ("brushless", "both", True):
+            raise ValueError("the lab reference requires the brushless model, both decks and guards")
+        # Preserve the identified mass, not the nominal sum of component weights.
+        return LAB_MASS_MG
+    if problem.crazyflie == "brushed":
+        if problem.propeller_guards:
+            raise ValueError("no guard model for the brushed Crazyflie 2.1")
+        base = 29000
+    elif problem.crazyflie == "brushless":
+        base = 34000 + (GUARD_DELTA_MG if problem.propeller_guards else 0)
+    else:
+        raise ValueError(f"unsupported Crazyflie: {problem.crazyflie}")
+    return base + sum(DECK_MASS_MG[name] for name in DECKS[problem.deck])
 
 
 def vehicle_mass(problem: CompileTimeProblem) -> float:
-    base_masses = {"brushless": 0.039, "brushed": 0.028}
-    deck_masses = {"none": 0.0, "aideck": 0.0044, "flowdeck": 0.0016, "both": 0.006}
-    try:
-        return base_masses[problem.crazyflie] + deck_masses[problem.deck]
-    except KeyError as error:
-        raise ValueError(f"unsupported vehicle configuration: {error.args[0]}") from error
+    return vehicle_mass_mg(problem) / 1e6
 
 
 def build_continuous_model(problem: CompileTimeProblem):
@@ -55,8 +83,8 @@ def build_continuous_model(problem: CompileTimeProblem):
 
     gravity = 9.81
     deck_properties = {
-        "aideck": (0.0044, np.array([0.030, 0.052, 0.008]), np.array([0.0, 0.0, 0.010])),
-        "flowdeck": (0.0016, np.array([0.021, 0.028, 0.004]), np.array([0.0, 0.0, -0.007])),
+        "aideck": (DECK_MASS_MG["aideck"] / 1e6, np.array([0.030, 0.052, 0.008]), np.array([0.0, 0.0, 0.010])),
+        "flowdeck": (DECK_MASS_MG["flowdeck"] / 1e6, np.array([0.021, 0.028, 0.004]), np.array([0.0, 0.0, -0.007])),
     }
 
     def rectangular_inertia(mass, dimensions):
@@ -74,18 +102,13 @@ def build_continuous_model(problem: CompileTimeProblem):
             np.dot(offset, offset) * np.eye(3) - np.outer(offset, offset)
         )
 
-    selected_decks = {
-        "none": (),
-        "aideck": ("aideck",),
-        "flowdeck": ("flowdeck",),
-        "both": ("aideck", "flowdeck"),
-    }.get(problem.deck)
-    if selected_decks is None:
-        raise ValueError(f"unsupported deck selection: {problem.deck}")
+    mass = vehicle_mass(problem)
+    selected_decks = DECKS[problem.deck]
+    base_mass = mass - sum(deck_properties[name][0] for name in selected_decks)
 
     match problem.crazyflie:
         case "brushless":
-            both_deck_mass = 0.045
+            both_deck_mass = LAB_MASS_MG / 1e6
             both_deck_inertia = np.array(
                 [
                     [2.3951e-5, 0.0, 0.0],
@@ -97,14 +120,14 @@ def build_continuous_model(problem: CompileTimeProblem):
             thrust_coefficient = 3.72e-8
             yaw_torque_coefficient = 7.73e-11
             thrust_to_torque = yaw_torque_coefficient / thrust_coefficient
-            both_decks = ("aideck", "flowdeck")
-            base_mass = both_deck_mass - sum(deck_properties[name][0] for name in both_decks)
+            both_decks = DECKS["both"]
+            reference_base_mass = both_deck_mass - sum(deck_properties[name][0] for name in both_decks)
             both_center = sum(
                 (deck_properties[name][0] * deck_properties[name][2] for name in both_decks),
                 np.zeros(3),
             ) / both_deck_mass
             base_inertia = both_deck_inertia - shifted_inertia(
-                base_mass, np.zeros((3, 3)), -both_center
+                reference_base_mass, np.zeros((3, 3)), -both_center
             )
             for name in both_decks:
                 deck_mass, dimensions, position = deck_properties[name]
@@ -113,8 +136,12 @@ def build_continuous_model(problem: CompileTimeProblem):
                     rectangular_inertia(deck_mass, dimensions),
                     position - both_center,
                 )
+            # Approximate the guard/leg mass difference as four equal point
+            # masses at the motors. Treat residual battery mass as central.
+            if not problem.propeller_guards:
+                delta = (GUARD_DELTA_MG / 1e6) * arm_offset**2
+                base_inertia -= np.diag([delta, delta, 2 * delta])
         case "brushed":
-            base_mass = 0.028
             base_inertia = np.array(
                 [
                     [16.571710e-6, 0.830806e-6, 0.718277e-6],
@@ -127,7 +154,6 @@ def build_continuous_model(problem: CompileTimeProblem):
         case _:
             raise ValueError(f"unsupported Crazyflie: {problem.crazyflie}")
 
-    mass = base_mass + sum(deck_properties[name][0] for name in selected_decks)
     center_of_mass = sum(
         (deck_properties[name][0] * deck_properties[name][2] for name in selected_decks),
         np.zeros(3),
@@ -449,7 +475,7 @@ def format_c_array(name: str, values, c_type: str = "float", constant: bool = Tr
     return "\n".join(lines)
 
 
-def emit_firmware_header(problem: CompileTimeProblem, A, B, f, Q, R, cache) -> Path:
+def render_firmware_header(problem: CompileTimeProblem, A, B, f, Q, R, cache) -> str:
     import numpy as np
 
     state_lower, state_upper = build_state_bounds(problem)
@@ -537,7 +563,7 @@ def emit_firmware_header(problem: CompileTimeProblem, A, B, f, Q, R, cache) -> P
       + 1.032633e-6f * raw_command + 5.484560e-4f;
 """
 
-    content = f"""\
+    return f"""\
 /* Autogenerated by tinympc_to_crazyflie_adapter.py. */
 #ifndef TINYMPC_GENERATED_PARAMS_H
 #define TINYMPC_GENERATED_PARAMS_H
@@ -554,6 +580,7 @@ def emit_firmware_header(problem: CompileTimeProblem, A, B, f, Q, R, cache) -> P
 #define TINYMPC_GENERATED_ADMM_RHO ((float){problem.admm_rho:.9g})
 #define TINYMPC_GENERATED_MAX_STATE_HALFSPACES {problem.max_active_state_halfspaces}
 #define TINYMPC_GENERATED_CONSTRAINED_HORIZON_KNOTS {problem.constrained_horizon_knots}
+#define TINYMPC_GENERATED_MASS_MG {vehicle_mass_mg(problem)}
 #define TINYMPC_GENERATED_IS_BRUSHLESS {1 if problem.crazyflie == "brushless" else 0}
 #define TINYMPC_GENERATED_HAS_AIDECK {1 if problem.deck in ("aideck", "both") else 0}
 #define TINYMPC_GENERATED_HAS_FLOWDECK {1 if problem.deck in ("flowdeck", "both") else 0}
@@ -606,10 +633,6 @@ static inline float tinympc_generated_normalized_command_to_thrust(float command
 #endif
 """
 
-    output_path = Path(__file__).resolve().parents[1] / "src/tinympc_generated_params.h"
-    output_path.write_text(content)
-    return output_path
-
 
 def validate_generated_problem(problem: CompileTimeProblem, A, B, f, Q, R, cache) -> None:
     import numpy as np
@@ -659,6 +682,7 @@ def validate_generated_problem(problem: CompileTimeProblem, A, B, f, Q, R, cache
 
 def validate(problem: CompileTimeProblem) -> None:
     """Checks for consistently supplied arguments to TinyMPC"""
+    vehicle_mass_mg(problem)
     if problem.state_dim <= 0 or problem.input_dim <= 0:
         raise ValueError("state_dim and input_dim must be positive")
     if problem.horizon_knots < 2:
@@ -671,6 +695,8 @@ def validate(problem: CompileTimeProblem) -> None:
         raise ValueError("constrained_horizon_knots must lie within the horizon")
     if problem.max_active_state_halfspaces < 1:
         raise ValueError("max_active_state_halfspaces must be at least one")
+    if problem.admm_max_iterations <= 0:
+        raise ValueError("admm_max_iterations must be positive")
     if problem.admm_rho <= 0.0:
         raise ValueError("admm_rho must be positive")
 
@@ -690,6 +716,7 @@ def print_config(problem: CompileTimeProblem) -> None:
     print(f"  STM32 scalar type: {problem.scalar_c_type}")
     print(f"  Crazyflie: {problem.crazyflie}")
     print(f"  deck: {problem.deck}")
+    print(f"  nominal mass: {vehicle_mass_mg(problem) / 1000:g} g")
     print(f"  propeller guards: {'yes' if problem.propeller_guards else 'no'}")
     print(
         "  obstacle half-spaces: "
@@ -723,17 +750,20 @@ def prompt_problem(defaults: CompileTimeProblem) -> CompileTimeProblem:
             break
         print("Please select 1, 2, 3, or 4.")
 
-    print("Propeller guards: 1) Attached  2) Not attached")
-    guards_default = "1" if defaults.propeller_guards else "2"
-    while True:
-        try:
-            guards_choice = input(f"Select 1 or 2 [{guards_default}]: ").strip()
-        except EOFError:
-            guards_choice = guards_default
-        guards_choice = guards_choice or guards_default
-        if guards_choice in ("1", "2"):
-            break
-        print("Please select 1 or 2.")
+    # The factory leg/guard options are specific to the brushless kit.
+    guards_choice = "2"
+    if crazyflie_choice == "1":
+        print("Propeller guards: 1) Attached  2) Not attached")
+        guards_default = "1" if defaults.propeller_guards else "2"
+        while True:
+            try:
+                guards_choice = input(f"Select 1 or 2 [{guards_default}]: ").strip()
+            except EOFError:
+                guards_choice = guards_default
+            guards_choice = guards_choice or guards_default
+            if guards_choice in ("1", "2"):
+                break
+            print("Please select 1 or 2.")
 
     values = {}
     for name, default, value_type in (
@@ -775,16 +805,28 @@ def prompt_problem(defaults: CompileTimeProblem) -> CompileTimeProblem:
     )
 
 
-def main() -> int:
-    problem = prompt_problem(PROBLEM)
+def generate(problem: CompileTimeProblem) -> str:
     validate(problem)
-    print_config(problem)
     A, B, f = linearize_discrete_model(problem)
     Q, R = build_cost_matrices(problem)
     cache = build_upstream_cache(problem, A, B, f, Q, R)
     validate_generated_problem(problem, A, B, f, Q, R, cache)
-    output_path = emit_firmware_header(problem, A, B, f, Q, R, cache)
-    print(f"generated {output_path}")
+    return render_firmware_header(problem, A, B, f, Q, R, cache)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", choices=PROFILES,
+                        help="regenerate a preset; omit to create a separate custom profile")
+    args = parser.parse_args()
+    name = args.profile or "custom"
+    problem = PROFILES[name] if args.profile else prompt_problem(CompileTimeProblem())
+    print_config(problem)
+    content = generate(problem)
+    output = PROFILE_DIR / name / "tinympc_generated_params.h"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(content)
+    print(f"Generated {output}. Build with make PROFILE={name}")
     return 0
 
 

@@ -43,6 +43,28 @@ extern "C" {
 #include <stdbool.h>
 
 #include "autoconf.h"
+
+#if TINYMPC_GENERATED_IS_BRUSHLESS
+#ifndef CONFIG_PLATFORM_CF21BL
+#error "Brushless TinyMPC parameters require the cf21bl firmware target"
+#endif
+#elif !defined(CONFIG_PLATFORM_CF2)
+#error "Brushed TinyMPC parameters require the cf2 firmware target"
+#endif
+static_assert(CONFIG_MODIFIED_CF_MASS == TINYMPC_GENERATED_MASS_MG,
+              "Firmware and TinyMPC vehicle masses must match");
+
+#include "platform_defaults.h"
+#ifdef TINYMPC_A2R_MOTOR_COMMANDS
+static_assert(TINYMPC_GENERATED_IS_BRUSHLESS && TINYMPC_GENERATED_MASS_MG == 45000 &&
+              TINYMPC_GENERATED_HAS_AIDECK && TINYMPC_GENERATED_HAS_FLOWDECK &&
+              TINYMPC_GENERATED_HAS_PROPELLER_GUARDS, "A2R commands require the lab model");
+#ifdef CONFIG_ENABLE_THRUST_BAT_COMPENSATED
+#error "A2R motor ratios must reach the brushless driver unchanged"
+#endif
+#elif !defined(CONFIG_ENABLE_THRUST_BAT_COMPENSATED)
+#error "Normalized thrust requests require Bitcraze battery compensation"
+#endif
 #include "app.h"
 #include "config.h"
 #include "FreeRTOS.h"
@@ -213,6 +235,10 @@ static void loadGeneratedSolverData(void) {
     ug(input) = tinympc_generated_hover_reference[input];
     lcu(input) = tinympc_generated_input_lower[input * (NHORIZON - 1)];
     ucu(input) = tinympc_generated_input_upper[input * (NHORIZON - 1)];
+#ifndef TINYMPC_A2R_MOTOR_COMMANDS
+    // THRUST_MAX applies only when the driver interprets commands as thrust.
+    ucu(input) = fminf(ucu(input), THRUST_MAX - tinympc_generated_physical_hover_thrust[input]);
+#endif
     R(input, input) = tinympc_generated_R_diagonal[input];
     for (int state = 0; state < NSTATES; ++state) {
       Kinf(input, state) = tinympc_generated_Kinf[input * NSTATES + state];
@@ -398,12 +424,20 @@ bool controllerOutOfTreeTest() {
 
 static void setMotorCommands(control_t* control, const setpoint_t* setpoint) {
   static_assert(NINPUTS == STABILIZER_NR_OF_MOTORS, "motor count mismatch");
-  // Bitcraze clips each normalized command and scales it by UINT16_MAX.
+  // Bitcraze scales each normalized channel to 16 bits. The selected driver
+  // configuration determines whether it then converts thrust to a motor ratio.
   control->controlMode = controlModeForce;
   for (int i = 0; i < NINPUTS; ++i) {
-    control->normalizedForces[i] = setpoint->mode.z == modeDisable ? 0.0f :
-        tinympc_generated_thrust_to_normalized_command(
-            ZU_new[0](i) + tinympc_generated_physical_hover_thrust[i]);
+    if (setpoint->mode.z == modeDisable) {
+      control->normalizedForces[i] = 0.0f;
+      continue;
+    }
+    const float thrust = ZU_new[0](i) + tinympc_generated_physical_hover_thrust[i];
+#ifdef TINYMPC_A2R_MOTOR_COMMANDS
+    control->normalizedForces[i] = tinympc_generated_thrust_to_normalized_command(thrust);
+#else
+    control->normalizedForces[i] = fminf(fmaxf(thrust / THRUST_MAX, 0.0f), 1.0f);
+#endif
   }
 }
 

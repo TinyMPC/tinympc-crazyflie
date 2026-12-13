@@ -27,15 +27,34 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - name: Check coordinate transforms
-        run: python3 tests/test_local_frame.py
-      - name: Check controller selection and motor outputs
-        run: python3 tests/test_firmware.py
+      - name: Run the frame and firmware tests for each preset
+        run: |
+          for profile in brushed brushless brushless-lab; do
+            make test PROFILE="$profile"
+          done
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.11'
+      - name: Regenerate the models in memory and compare the checked-in data
+        run: |
+          python3 -m pip install numpy==1.26.4 autograd==1.7.0
+          python3 tests/test_profiles.py -v
 
   firmware:
-    name: Build Crazyflie firmware
+    name: Firmware (${{ matrix.profile }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {profile: brushed, board: cf2, mass: 29000}
+          - {profile: brushless, board: cf21bl, mass: 34000}
+          - {profile: brushless-lab, board: cf21bl, mass: 45000}
+    env:
+      PROFILE: ${{ matrix.profile }}
+      BOARD: ${{ matrix.board }}
+      MASS_MG: ${{ matrix.mass }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -52,17 +71,38 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib
           arm-none-eabi-g++ --version
-      - name: Build the out-of-tree controller
+      - name: Verify the board, generated parameters and binary
         run: |
-          make -j2 | tee "$RUNNER_TEMP/firmware.log"
-          test -s build/cf2.bin
-          grep -qx 'CONFIG_CONTROLLER_OOT=y' build/.config
+          make -j2 PROFILE="$PROFILE" | tee "$RUNNER_TEMP/firmware.log"
+          out="build/$PROFILE"
+          test -s "$out/$BOARD.bin"
+          grep -Fxq "CONFIG_PLATFORM_${BOARD^^}=y" "$out/.config"
+          grep -Fxq 'CONFIG_CONTROLLER_OOT=y' "$out/.config"
+          grep -Fxq "CONFIG_MODIFIED_CF_MASS=$MASS_MG" "$out/.config"
+          grep -Fq "/profiles/$PROFILE/tinympc_generated_params.h" "$out/app/src/.controller_tinympc.o.cmd"
+          if [[ "$PROFILE" == brushless-lab ]]; then
+            grep -Fxq '# CONFIG_ENABLE_THRUST_BAT_COMPENSATED is not set' "$out/.config"
+            grep -Fq -- '-DTINYMPC_A2R_MOTOR_COMMANDS=1' "$out/app/src/.controller_tinympc.o.cmd"
+          else
+            grep -Fxq 'CONFIG_ENABLE_THRUST_BAT_COMPENSATED=y' "$out/.config"
+          fi
+          git diff --exit-code -- profiles
+      - name: Check default selection, switching and invalid profiles
+        if: matrix.profile == 'brushed'
+        run: |
+          unset PROFILE
+          make check-config
+          grep -Fxq 'CONFIG_PLATFORM_CF21BL=y' build/brushless-lab/.config
+          make check-config PROFILE=brushless
+          grep -Fxq 'CONFIG_MODIFIED_CF_MASS=34000' build/brushless/.config
+          make check-config PROFILE=brushed
+          if make check-config PROFILE=brushles; then exit 1; fi
+          cp build/brushless/.config build/brushed/.config
+          if make check-config PROFILE=brushed; then exit 1; fi
       - name: Report memory usage
         run: |
-          # Use the capacities printed by Bitcraze for the selected target.
           {
-            echo '### Crazyflie memory usage (bytes)'
-            echo
+            echo "### $PROFILE ($BOARD) memory usage in bytes"
             echo '```'
             for region in Flash RAM CCM; do
               grep -E "^$region +[|]" "$RUNNER_TEMP/firmware.log"
