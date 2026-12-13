@@ -2,7 +2,7 @@
 
 Run TinyMPC as an out-of-tree controller on [Bitcraze Crazyflie firmware 2026.08](https://github.com/bitcraze/crazyflie-firmware/releases/tag/2026.08). The controller uses the upstream firmware directly. All integration code lives in [the controller app](apps/controller_tinympc_eigen/).
 
-**Migration status** — The firmware builds and the host tests pass. Hardware validation of the new firmware is pending. The supplied parameters target a Crazyflie 2.1 Brushless with an AI-deck, Flow deck and propeller guards.
+The supplied parameters target a Crazyflie 2.1 Brushless with an AI-deck, Flow deck and propeller guards.
 
 ## Build
 
